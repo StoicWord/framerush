@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Drawing;
 using System.Net;
@@ -6,7 +6,6 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Media;
 using System.Windows.Forms;
 
 namespace FrameRush;
@@ -76,17 +75,6 @@ internal sealed class MainForm : Form
     private int replayDurationSeconds = 60;
     private bool replayStartPending;
     private DateTime nextProcessScanUtc = DateTime.MinValue;
-    private DateTime nextCaptureRetryUtc = DateTime.MinValue;
-    private Keys replayHotkey = Keys.F9;
-    private Label? replayDetailsLabel;
-    private Label? replayMinecraftLabel;
-    private Label? replayLastSavedLabel;
-    private string lastSavedReplay = "None";
-    private string lastReplayError = "";
-    private bool hotkeyRegistered;
-    private readonly AudioMixerSettings audioMixerSettings = new();
-    private FlowLayoutPanel? microphoneRows;
-    private Label? audioDeviceStatus;
 
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
@@ -140,10 +128,8 @@ internal sealed class MainForm : Form
         monitorTimer.Start();
         content.SizeChanged += (_, _) => ResizePageContent();
         pageHost.SizeChanged += (_, _) => ResizePageContent();
-        LoadReplaySettings();
-        replayEngine.AudioSettings = audioMixerSettings;
-        HandleCreated += (_, _) => RegisterReplayHotkey();
-        HandleDestroyed += (_, _) => UnregisterReplayHotkey();
+        HandleCreated += (_, _) => RegisterHotKey(Handle, 0xF909, 0, 0x78); // F9
+        HandleDestroyed += (_, _) => UnregisterHotKey(Handle, 0xF909);
         FormClosing += (_, _) => { monitorTimer.Stop(); replayEngine.Dispose(); RestoreAll(false); };
     }
 
@@ -155,7 +141,9 @@ internal sealed class MainForm : Form
     {
         const int WM_HOTKEY = 0x0312;
         if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == 0xF909)
+        {
             _ = SaveReplayFromHotkeyAsync();
+        }
         base.WndProc(ref m);
     }
 
@@ -164,17 +152,13 @@ internal sealed class MainForm : Form
         try
         {
             string result = await replayEngine.SaveReplayAsync(replayDurationSeconds, ReplayDirectory);
-            lastSavedReplay = result;
-            lastReplayError = "";
-            SystemSounds.Asterisk.Play();
             if (!IsDisposed && IsHandleCreated)
-                BeginInvoke(() => { if (replayStatusLabel != null) replayStatusLabel.Text = "Saved: " + result; if (replayLastSavedLabel != null) replayLastSavedLabel.Text = "Last saved: " + result; });
+                BeginInvoke(() => { if (replayStatusLabel != null) replayStatusLabel.Text = result; });
         }
         catch (Exception ex)
         {
-            lastReplayError = "Replay save failed: " + ex.Message;
             if (!IsDisposed && IsHandleCreated)
-                BeginInvoke(() => { if (replayStatusLabel != null) replayStatusLabel.Text = lastReplayError; });
+                BeginInvoke(() => { if (replayStatusLabel != null) replayStatusLabel.Text = "Replay save failed: " + ex.Message; });
         }
     }
 
@@ -319,7 +303,7 @@ internal sealed class MainForm : Form
                 if (File.Exists(config))
                 {
                     using var doc = JsonDocument.Parse(File.ReadAllText(config));
-                    if (doc.RootElement.TryGetProperty("directory", out var d) && !string.IsNullOrWhiteSpace(d.GetString())) return d.GetString()!;
+                    if (doc.RootElement.TryGetProperty("directory", out var d) && Directory.Exists(d.GetString())) return d.GetString()!;
                 }
             }
             catch { }
@@ -327,58 +311,15 @@ internal sealed class MainForm : Form
         }
     }
 
-    private string ReplaySettingsPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FrameRush", "replay-settings.json");
-
-    private void LoadReplaySettings()
+    private void SaveReplayDirectory(string directory)
     {
         try
         {
-            if (!File.Exists(ReplaySettingsPath)) return;
-            using var doc = JsonDocument.Parse(File.ReadAllText(ReplaySettingsPath));
-            if (doc.RootElement.TryGetProperty("duration", out var duration) && duration.TryGetInt32(out int seconds)) replayDurationSeconds = seconds == 30 ? 30 : 60;
-            if (doc.RootElement.TryGetProperty("hotkey", out var key) && Enum.TryParse<Keys>(key.GetString(), true, out var parsed) && (int)parsed >= (int)Keys.F1 && (int)parsed <= (int)Keys.F12) replayHotkey = parsed;
-            if (doc.RootElement.TryGetProperty("audio", out var audio))
-            {
-                var loaded = audio.Deserialize<AudioMixerSettings>();
-                if (loaded != null)
-                {
-                    audioMixerSettings.DesktopAudioEnabled = loaded.DesktopAudioEnabled;
-                    audioMixerSettings.DesktopVolume = loaded.DesktopVolume;
-                    audioMixerSettings.MasterVolume = loaded.MasterVolume;
-                    audioMixerSettings.Microphones = loaded.Microphones ?? new List<MicrophoneChannel>();
-                    replayEngine.AudioSettings = audioMixerSettings;
-                }
-            }
-        }
-        catch { }
-    }
-
-    private void SaveReplaySettings(string? directory = null)
-    {
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(ReplaySettingsPath)!);
-            string existingDirectory = directory ?? ReplayDirectory;
-            replayEngine.AudioSettings = audioMixerSettings;
-            File.WriteAllText(ReplaySettingsPath, JsonSerializer.Serialize(new { directory = existingDirectory, duration = replayDurationSeconds, hotkey = replayHotkey.ToString(), audio = audioMixerSettings }, new JsonSerializerOptions { WriteIndented = true }));
+            string config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FrameRush", "replay-settings.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(config)!);
+            File.WriteAllText(config, JsonSerializer.Serialize(new { directory }));
         }
         catch (Exception ex) { MessageBox.Show("Could not save replay settings: " + ex.Message, "FrameRush", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
-    }
-
-    private void SaveReplayDirectory(string directory) => SaveReplaySettings(directory);
-
-    private void RegisterReplayHotkey()
-    {
-        if (!IsHandleCreated) return;
-        UnregisterReplayHotkey();
-        hotkeyRegistered = RegisterHotKey(Handle, 0xF909, 0, (uint)replayHotkey);
-        if (!hotkeyRegistered && replayStatusLabel != null) replayStatusLabel.Text = $"Could not register global {replayHotkey} hotkey (another app may own it).";
-    }
-
-    private void UnregisterReplayHotkey()
-    {
-        if (hotkeyRegistered && IsHandleCreated) UnregisterHotKey(Handle, 0xF909);
-        hotkeyRegistered = false;
     }
 
     private void BuildHub()
@@ -405,256 +346,53 @@ internal sealed class MainForm : Form
 
     private void BuildRecordingPage()
     {
-        var root = new TableLayoutPanel
+        var f = PageFlow(); pageHost.Controls.Add(f);
+        var status = Card("Instant Replay", "Automatic capture starts when FrameRush detects a Minecraft / Badlion Java process. Press F9 to save the previous 30 or 60 seconds.", 150);
+        replayStatusLabel = AddText(status, replayEngine.Status, 21, 91, status.Width - 45, true);
+        var saveNow = MakeButton("Save replay now  •  F9", true);
+        saveNow.Location = new Point(20, 112);
+        saveNow.Click += async (_, _) =>
         {
-            Dock = DockStyle.Fill, BackColor = Bg, ColumnCount = 1, RowCount = 4,
-            Padding = new Padding(0, 0, 10, 12), Margin = Padding.Empty, AutoScroll = true
+            try { replayStatusLabel.Text = await replayEngine.SaveReplayAsync(replayDurationSeconds, ReplayDirectory); }
+            catch (Exception ex) { replayStatusLabel.Text = "Replay save failed: " + ex.Message; }
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 82));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 370));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 300));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 170));
-        pageHost.Controls.Add(root);
+        status.Controls.Add(saveNow);
+        f.Controls.Add(status);
 
-        // Live status strip: every value comes from the real capture engine.
-        var status = new Panel { Dock = DockStyle.Fill, BackColor = PanelBg, Margin = new Padding(0, 0, 0, 12), Padding = new Padding(16) };
-        var statusTitle = new Label { Text = "REPLAY STUDIO", ForeColor = TextMain, Font = new Font("Segoe UI", 12, FontStyle.Bold), AutoSize = true, Location = new Point(16, 12) };
-        replayStatusLabel = new Label { Text = replayEngine.Status, ForeColor = TextMuted, Font = new Font("Segoe UI", 9), AutoSize = true, Location = new Point(17, 42) };
-        var statusRight = new Label { Text = $"{replayHotkey}  •  {replayDurationSeconds}s replay", ForeColor = Accent2, Font = new Font("Segoe UI", 9, FontStyle.Bold), AutoSize = true, Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(Math.Max(520, pageHost.ClientSize.Width - 245), 25) };
-        status.Controls.Add(statusTitle); status.Controls.Add(replayStatusLabel); status.Controls.Add(statusRight);
-        root.Controls.Add(status, 0, 0);
-
-        // OBS-inspired three-dock workspace.
-        var workspace = new TableLayoutPanel
+        var settings = Card("Recording settings", "Replay files are saved as MKV in your chosen directory. F9 is registered globally while FrameRush is running.", 265);
+        AddText(settings, "Replay length", 20, 86, 150, true);
+        var duration = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(20, 108), Width = 180, BackColor = PanelAlt, ForeColor = TextMain };
+        duration.Items.AddRange(new object[] { "30 seconds", "60 seconds" }); duration.SelectedIndex = 1;
+        duration.SelectedIndexChanged += (_, _) => replayDurationSeconds = duration.SelectedIndex == 0 ? 30 : 60;
+        settings.Controls.Add(duration);
+        AddText(settings, "Capture mode", 235, 86, 150, true);
+        var quality = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(235, 108), Width = 190, BackColor = PanelAlt, ForeColor = TextMain };
+        quality.Items.AddRange(new object[] { "Adaptive low overhead (720p30)", "1080p 60 FPS (higher load)" }); quality.SelectedIndex = 0; quality.Enabled = false; settings.Controls.Add(quality);
+        AddText(settings, "Save hotkey", 460, 86, 150, true);
+        var hotkey = new TextBox { Text = "F9", ReadOnly = true, Location = new Point(460, 108), Width = 100, BackColor = PanelAlt, ForeColor = TextMain };
+        settings.Controls.Add(hotkey);
+        AddText(settings, "Clip save directory", 20, 158, 180, true);
+        var directory = new TextBox { Text = ReplayDirectory, ReadOnly = true, Location = new Point(20, 181), Width = Math.Max(240, settings.Width - 190), BackColor = PanelAlt, ForeColor = TextMain };
+        settings.Controls.Add(directory);
+        var browse = MakeButton("Browse…"); browse.Location = new Point(settings.Width - 140, 177);
+        browse.Click += (_, _) =>
         {
-            Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = Bg,
-            Margin = new Padding(0, 0, 0, 12), Padding = Padding.Empty
+            using var dialog = new FolderBrowserDialog { Description = "Choose where FrameRush saves replay clips", SelectedPath = Directory.Exists(directory.Text) ? directory.Text : Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), ShowNewFolderButton = true };
+            if (dialog.ShowDialog(this) == DialogResult.OK) { directory.Text = dialog.SelectedPath; SaveReplayDirectory(dialog.SelectedPath); }
         };
-        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 19));
-        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 49));
-        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
-        root.Controls.Add(workspace, 0, 1);
+        settings.Controls.Add(browse);
+        f.Controls.Add(settings);
 
-        var profile = CreateStudioDock("CAPTURE PROFILE", "Automatic game detection");
-        var profileInfo = new Label
-        {
-            Text = "MINECRAFT REPLAY\r\n\r\nFrameRush watches for the configured Minecraft / Badlion Java process and starts capture when detected.\r\n\r\nCapture source\r\nWindows desktop (Desktop Duplication)",
-            Dock = DockStyle.Fill, ForeColor = TextMuted, Font = new Font("Segoe UI", 8.5f),
-            Padding = new Padding(12), BackColor = PanelBg
-        };
-        profile.Controls.Add(profileInfo);
-        workspace.Controls.Add(profile, 0, 0);
-
-        var preview = CreateStudioDock("PREVIEW", "Actual capture preview is not available in this build");
-        var previewCanvas = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(8, 9, 12), Margin = new Padding(10) };
-        var previewLabel = new Label
-        {
-            Text = "LIVE PREVIEW UNAVAILABLE\r\n\r\nCapture runs in the background.\r\nNo simulated gameplay or fake preview is displayed.",
-            Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
-            ForeColor = TextMuted, Font = new Font("Segoe UI", 10, FontStyle.Bold)
-        };
-        previewCanvas.Controls.Add(previewLabel);
-        preview.Controls.Add(previewCanvas);
-        workspace.Controls.Add(preview, 1, 0);
-
-        var mixerDock = CreateStudioDock("AUDIO MIXER", "Independent source gain • master output");
-        var mixerBody = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false,
-            AutoScroll = true, BackColor = PanelBg, Padding = new Padding(9)
-        };
-        mixerDock.Controls.Add(mixerBody);
-        BuildAudioMixer(mixerBody);
-        workspace.Controls.Add(mixerDock, 2, 0);
-
-        // Source and replay-control docks.
-        var lower = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Bg, Margin = new Padding(0, 0, 0, 12) };
-        lower.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
-        lower.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-        root.Controls.Add(lower, 0, 2);
-
-        var sources = CreateStudioDock("SOURCES", "Active inputs configured for the replay engine");
-        var sourceText = new Label
-        {
-            Dock = DockStyle.Fill, ForeColor = TextMuted, Font = new Font("Segoe UI", 8.5f),
-            Padding = new Padding(12), Text =
-                "VIDEO  •  Windows desktop capture (ddagrab)\r\n" +
-                (replayEngine.AudioSettings.DesktopAudioEnabled ? "AUDIO  •  Desktop loopback enabled\r\n" : "AUDIO  •  Desktop loopback disabled\r\n") +
-                $"MICROPHONES  •  {audioMixerSettings.Microphones.Count(m => m.Enabled)} enabled input(s)\r\n\r\n" +
-                "Use the Audio Mixer dock to add, remove, enable or configure microphone inputs."
-        };
-        sources.Controls.Add(sourceText);
-        lower.Controls.Add(sources, 0, 0);
-
-        var controls = CreateStudioDock("REPLAY CONTROLS", "Rolling buffer and clip destination");
-        var controlBody = new Panel { Dock = DockStyle.Fill, BackColor = PanelBg, Padding = new Padding(12) };
-        var saveNow = MakeButton("SAVE REPLAY  •  " + replayHotkey, true);
-        saveNow.Width = 190; saveNow.Location = new Point(12, 12);
-        saveNow.Click += async (_, _) => await SaveReplayFromHotkeyAsync();
-        controlBody.Controls.Add(saveNow);
-        var duration = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(215, 16), Width = 125, BackColor = PanelAlt, ForeColor = TextMain };
-        duration.Items.AddRange(new object[] { "30 seconds", "60 seconds" });
-        duration.SelectedIndex = replayDurationSeconds == 30 ? 0 : 1;
-        duration.SelectedIndexChanged += (_, _) => { replayDurationSeconds = duration.SelectedIndex == 0 ? 30 : 60; SaveReplaySettings(); };
-        controlBody.Controls.Add(duration);
-        var hotkey = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(350, 16), Width = 75, BackColor = PanelAlt, ForeColor = TextMain };
-        hotkey.Items.AddRange(Enumerable.Range(1, 12).Select(i => "F" + i).Cast<object>().ToArray());
-        hotkey.SelectedItem = replayHotkey.ToString();
-        hotkey.SelectedIndexChanged += (_, _) =>
-        {
-            if (hotkey.SelectedItem is string value && Enum.TryParse<Keys>(value, out var key))
-            {
-                replayHotkey = key; RegisterReplayHotkey(); SaveReplaySettings();
-                saveNow.Text = "SAVE REPLAY  •  " + replayHotkey;
-                statusRight.Text = $"{replayHotkey}  •  {replayDurationSeconds}s replay";
-            }
-        };
-        controlBody.Controls.Add(hotkey);
-        replayDetailsLabel = new Label
-        {
-            Text = $"Buffer: {(replayEngine.IsRunning ? replayEngine.BufferedSeconds + " completed segments" : "inactive")}   •   {replayEngine.Encoder}   •   {replayEngine.Resolution} / {replayEngine.Fps} FPS target",
-            ForeColor = TextMuted, AutoSize = true, Location = new Point(14, 62), Font = new Font("Segoe UI", 8.5f)
-        };
-        controlBody.Controls.Add(replayDetailsLabel);
-        replayMinecraftLabel = new Label { Text = "Minecraft detection: " + gameStatus.Text, ForeColor = TextMuted, AutoSize = true, Location = new Point(14, 86), Font = new Font("Segoe UI", 8.5f) };
-        controlBody.Controls.Add(replayMinecraftLabel);
-        replayLastSavedLabel = new Label { Text = "Last saved: " + lastSavedReplay, ForeColor = TextMuted, AutoSize = true, Location = new Point(14, 110), Font = new Font("Segoe UI", 8.5f) };
-        controlBody.Controls.Add(replayLastSavedLabel);
-        controls.Controls.Add(controlBody);
-        lower.Controls.Add(controls, 1, 0);
-
-        var diagnostics = CreateStudioDock("ENGINE DIAGNOSTICS", "Real FFmpeg / capture engine state");
-        var diagnosticText = new Label
-        {
-            Dock = DockStyle.Fill, ForeColor = TextMuted, Font = new Font("Segoe UI", 8.5f), Padding = new Padding(12),
-            Text = $"Status: {replayEngine.Status}\r\nEncoder: {replayEngine.Encoder}\r\nResolution: {replayEngine.Resolution}\r\nFPS target: {replayEngine.Fps}\r\nLast error: {(string.IsNullOrWhiteSpace(replayEngine.LastError) ? "None" : replayEngine.LastError)}"
-        };
-        diagnostics.Controls.Add(diagnosticText);
-        root.Controls.Add(diagnostics, 0, 3);
-    }
-
-    private Panel CreateStudioDock(string title, string subtitle)
-    {
-        var dock = new Panel { Dock = DockStyle.Fill, BackColor = PanelBg, Margin = new Padding(0, 0, 10, 0), Padding = new Padding(0) };
-        var header = new Panel { Dock = DockStyle.Top, Height = 54, BackColor = PanelAlt };
-        header.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = TextMain, Font = new Font("Segoe UI", 9, FontStyle.Bold), Location = new Point(12, 8) });
-        header.Controls.Add(new Label { Text = subtitle, AutoSize = true, ForeColor = TextMuted, Font = new Font("Segoe UI", 7.5f), Location = new Point(12, 29) });
-        dock.Controls.Add(header);
-        return dock;
-    }
-
-    private void BuildAudioMixer(FlowLayoutPanel host)
-    {
-        var desktop = CreateMixerChannel("DESKTOP AUDIO", "Windows output loopback", audioMixerSettings.DesktopAudioEnabled, audioMixerSettings.DesktopVolume,
-            enabled => { audioMixerSettings.DesktopAudioEnabled = enabled; SaveReplaySettings(); },
-            volume => { audioMixerSettings.DesktopVolume = volume; SaveReplaySettings(); });
-        host.Controls.Add(desktop);
-
-        var masterPanel = new Panel { Width = Math.Max(260, host.ClientSize.Width - 30), Height = 74, BackColor = PanelAlt, Margin = new Padding(0, 0, 0, 7), Padding = new Padding(8) };
-        masterPanel.Controls.Add(new Label { Text = "MASTER OUTPUT", AutoSize = true, ForeColor = TextMain, Font = new Font("Segoe UI", 8, FontStyle.Bold), Location = new Point(8, 7) });
-        var masterValue = new Label { Text = audioMixerSettings.MasterVolume + "%", AutoSize = true, ForeColor = Accent2, Location = new Point(215, 8) };
-        masterPanel.Controls.Add(masterValue);
-        var master = new TrackBar { Minimum = 0, Maximum = 100, Value = Math.Clamp(audioMixerSettings.MasterVolume, 0, 100), TickFrequency = 25, Location = new Point(5, 28), Width = 235, Height = 38, BackColor = PanelAlt };
-        master.ValueChanged += (_, _) => { audioMixerSettings.MasterVolume = master.Value; masterValue.Text = master.Value + "%"; SaveReplaySettings(); };
-        masterPanel.Controls.Add(master);
-        host.Controls.Add(masterPanel);
-
-        var micHeader = new Panel { Width = Math.Max(260, host.ClientSize.Width - 30), Height = 38, BackColor = PanelAlt, Margin = new Padding(0, 5, 0, 5) };
-        micHeader.Controls.Add(new Label { Text = "MICROPHONE INPUTS", AutoSize = true, ForeColor = TextMain, Font = new Font("Segoe UI", 8, FontStyle.Bold), Location = new Point(8, 11) });
-        var add = MakeButton("+ ADD", true); add.Width = 76; add.Height = 27; add.Location = new Point(Math.Max(170, micHeader.Width - 88), 5);
-        add.Click += async (_, _) =>
-        {
-            try
-            {
-                var devices = await replayEngine.EnumerateMicrophonesAsync();
-                if (devices.Count == 0) { if (audioDeviceStatus != null) audioDeviceStatus.Text = "No DirectShow microphone inputs detected. Check Windows microphone permissions and drivers."; return; }
-                string selected = devices.FirstOrDefault(d => !audioMixerSettings.Microphones.Any(m => m.DeviceName.Equals(d, StringComparison.OrdinalIgnoreCase))) ?? devices[0];
-                audioMixerSettings.Microphones.Add(new MicrophoneChannel { DeviceName = selected, DisplayName = "Microphone " + (audioMixerSettings.Microphones.Count + 1), Volume = 100, Enabled = true });
-                SaveReplaySettings(); RenderMicrophoneRows(devices);
-                if (audioDeviceStatus != null) audioDeviceStatus.Text = devices.Count + " input device(s) detected.";
-            }
-            catch (Exception ex) { if (audioDeviceStatus != null) audioDeviceStatus.Text = "Microphone detection failed: " + ex.Message; }
-        };
-        micHeader.Controls.Add(add);
-        host.Controls.Add(micHeader);
-
-        microphoneRows = new FlowLayoutPanel
-        {
-            Width = Math.Max(260, host.ClientSize.Width - 30), Height = 126, AutoScroll = true,
-            FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = PanelBg, Padding = new Padding(0), Margin = new Padding(0)
-        };
-        host.Controls.Add(microphoneRows);
-        var refresh = MakeButton("Refresh input devices"); refresh.Width = 160; refresh.Height = 29;
-        refresh.Click += async (_, _) =>
-        {
-            try { var devices = await replayEngine.EnumerateMicrophonesAsync(); RenderMicrophoneRows(devices); if (audioDeviceStatus != null) audioDeviceStatus.Text = devices.Count + " microphone device(s) detected."; }
-            catch (Exception ex) { if (audioDeviceStatus != null) audioDeviceStatus.Text = "Device refresh failed: " + ex.Message; }
-        };
-        host.Controls.Add(refresh);
-        audioDeviceStatus = new Label { Text = "Detecting microphone inputs…", AutoSize = true, ForeColor = TextMuted, Font = new Font("Segoe UI", 7.5f), Margin = new Padding(2, 4, 2, 2) };
-        host.Controls.Add(audioDeviceStatus);
-        var note = new Label { Text = "Game audio is currently included in Desktop Audio. Separate Minecraft-only audio requires Windows per-process loopback capture.", AutoSize = true, MaximumSize = new Size(Math.Max(250, host.ClientSize.Width - 35), 0), ForeColor = TextMuted, Font = new Font("Segoe UI", 7.5f), Margin = new Padding(2, 5, 2, 2) };
-        host.Controls.Add(note);
-        _ = LoadAndRenderMicrophonesAsync();
-    }
-
-    private Panel CreateMixerChannel(string title, string subtitle, bool isEnabled, int volume, Action<bool> onEnabled, Action<int> onVolume)
-    {
-        var panel = new Panel { Width = 300, Height = 88, BackColor = PanelAlt, Margin = new Padding(0, 0, 0, 7), Padding = new Padding(8) };
-        var enabled = new CheckBox { Text = title, Checked = isEnabled, AutoSize = true, ForeColor = TextMain, Font = new Font("Segoe UI", 8, FontStyle.Bold), Location = new Point(7, 6) };
-        enabled.CheckedChanged += (_, _) => onEnabled(enabled.Checked);
-        panel.Controls.Add(enabled);
-        panel.Controls.Add(new Label { Text = subtitle, AutoSize = true, ForeColor = TextMuted, Font = new Font("Segoe UI", 7), Location = new Point(8, 27) });
-        var value = new Label { Text = volume + "%", AutoSize = true, ForeColor = Accent2, Font = new Font("Segoe UI", 7, FontStyle.Bold), Location = new Point(225, 7) };
-        panel.Controls.Add(value);
-        var level = new TrackBar { Minimum = 0, Maximum = 100, Value = Math.Clamp(volume, 0, 100), TickFrequency = 25, Location = new Point(4, 43), Width = 245, Height = 38, BackColor = PanelAlt };
-        level.ValueChanged += (_, _) => { value.Text = level.Value + "%"; onVolume(level.Value); };
-        panel.Controls.Add(level);
-        return panel;
-    }
-
-    private async Task LoadAndRenderMicrophonesAsync()
-    {
-        try { var devices = await replayEngine.EnumerateMicrophonesAsync(); RenderMicrophoneRows(devices); if (audioDeviceStatus != null) audioDeviceStatus.Text = devices.Count + " microphone device(s) detected."; }
-        catch (Exception ex) { if (audioDeviceStatus != null) audioDeviceStatus.Text = "Microphone enumeration unavailable: " + ex.Message; }
-    }
-
-    private void RenderMicrophoneRows(IReadOnlyList<string> devices)
-    {
-        if (microphoneRows == null || microphoneRows.IsDisposed) return;
-        microphoneRows.SuspendLayout(); microphoneRows.Controls.Clear();
-        foreach (var mic in audioMixerSettings.Microphones.ToList())
-        {
-            var row = new Panel { Width = Math.Max(245, microphoneRows.ClientSize.Width - 22), Height = 88, BackColor = PanelAlt, Margin = new Padding(0, 0, 0, 6) };
-            var enabled = new CheckBox { Checked = mic.Enabled, Text = mic.DisplayName, ForeColor = TextMain, AutoSize = true, Location = new Point(7, 5), Font = new Font("Segoe UI", 8, FontStyle.Bold) };
-            enabled.CheckedChanged += (_, _) => { mic.Enabled = enabled.Checked; SaveReplaySettings(); };
-            row.Controls.Add(enabled);
-            var device = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(7, 28), Width = Math.Max(135, row.Width - 82), BackColor = PanelBg, ForeColor = TextMain, Font = new Font("Segoe UI", 7.5f) };
-            foreach (string name in devices) device.Items.Add(name);
-            if (device.Items.Contains(mic.DeviceName)) device.SelectedItem = mic.DeviceName;
-            else if (device.Items.Count > 0) device.SelectedIndex = 0;
-            device.SelectedIndexChanged += (_, _) => { if (device.SelectedItem is string value) { mic.DeviceName = value; SaveReplaySettings(); } };
-            row.Controls.Add(device);
-            var level = new TrackBar { Minimum = 0, Maximum = 100, Value = Math.Clamp(mic.Volume, 0, 100), TickFrequency = 25, Location = new Point(4, 51), Width = Math.Max(130, row.Width - 80), Height = 34, BackColor = PanelAlt };
-            level.ValueChanged += (_, _) => { mic.Volume = level.Value; SaveReplaySettings(); };
-            row.Controls.Add(level);
-            var remove = MakeButton("×"); remove.Location = new Point(row.Width - 54, 26); remove.Width = 42; remove.Height = 29;
-            remove.Click += (_, _) => { audioMixerSettings.Microphones.Remove(mic); SaveReplaySettings(); RenderMicrophoneRows(devices); };
-            row.Controls.Add(remove);
-            microphoneRows.Controls.Add(row);
-        }
-        if (audioMixerSettings.Microphones.Count == 0)
-            microphoneRows.Controls.Add(new Label { Text = "No microphone inputs added. Select + ADD to create a channel.", AutoSize = true, ForeColor = TextMuted, Padding = new Padding(5, 12, 0, 0) });
-        microphoneRows.ResumeLayout();
-        replayEngine.AudioSettings = audioMixerSettings;
+        var note = Card("Low-overhead capture", "Uses FFmpeg Desktop Duplication (when supported) with Intel Quick Sync hardware encoding. The capture is the Windows desktop while Minecraft is detected, not an isolated game-window hook. If hardware encoding is unavailable, capture will report an error instead of silently loading the CPU with software encoding.", 145);
+        f.Controls.Add(note);
     }
 
     private void BuildPreviewPage()
     {
         var f = PageFlow(); pageHost.Controls.Add(f);
-        var preview = Card("Live recording preview", "The replay engine records the Windows desktop in the background. An embedded live video preview is not implemented in this source update.", 430);
+        var preview = Card("Live recording preview", "This area is reserved for the live capture preview. It will show the same frames being written to the replay buffer when the capture backend is connected.", 430);
         var canvas = new Panel { Location = new Point(20, 82), Width = preview.Width - 40, Height = 300, BackColor = Color.FromArgb(8, 9, 12), BorderStyle = BorderStyle.FixedSingle };
-        var label = new Label { Text = "LIVE PREVIEW NOT IMPLEMENTED\r\n\r\nReplay capture can run in the background without an embedded preview.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = TextMuted, Font = new Font("Segoe UI", 11, FontStyle.Bold) };
+        var label = new Label { Text = "PREVIEW NOT ACTIVE\r\n\r\nStart FrameRush replay capture to see the live game feed here.", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = TextMuted, Font = new Font("Segoe UI", 11, FontStyle.Bold) };
         canvas.Controls.Add(label); preview.Controls.Add(canvas);
         AddText(preview, "No fake preview is shown when capture is stopped.", 21, 395, preview.Width - 45);
         f.Controls.Add(preview);
@@ -798,16 +536,13 @@ internal sealed class MainForm : Form
     {
         int keep = processList.SelectedItems.Count > 0 && int.TryParse(processList.SelectedItems[0].SubItems[1].Text, out int oldPid) ? oldPid : selectedPid;
         processList.BeginUpdate(); processList.Items.Clear();
-        foreach (var proc in Process.GetProcesses().OrderBy(p => p.Id))
+        foreach (var proc in Process.GetProcesses().Where(p => p.ProcessName.Equals("javaw", StringComparison.OrdinalIgnoreCase) || p.ProcessName.Equals("java", StringComparison.OrdinalIgnoreCase)).OrderBy(p => p.Id))
         {
             try
             {
-                if (!proc.ProcessName.Equals("javaw", StringComparison.OrdinalIgnoreCase) && !proc.ProcessName.Equals("java", StringComparison.OrdinalIgnoreCase)) continue;
-                var metadata = ReadProcessMetadata(proc.Id);
-                string cmd = metadata.CommandLine;
-                string shortCmd = string.IsNullOrWhiteSpace(cmd) ? "Java process (metadata unavailable)" : cmd + "  [" + Path.GetFileName(metadata.ExecutablePath) + "]";
-                string searchable = cmd + " " + metadata.ExecutablePath;
-                bool likely = IsMinecraftProcess(searchable);
+                string cmd = ReadCommandLine(proc.Id);
+                string shortCmd = string.IsNullOrWhiteSpace(cmd) ? "Java process (metadata unavailable)" : cmd;
+                bool likely = shortCmd.Contains("minecraft", StringComparison.OrdinalIgnoreCase) || shortCmd.Contains("badlion", StringComparison.OrdinalIgnoreCase) || shortCmd.Contains("net.minecraft", StringComparison.OrdinalIgnoreCase) || shortCmd.Contains("1.8.9", StringComparison.OrdinalIgnoreCase);
                 var item = new ListViewItem(likely ? "Minecraft candidate — " + Truncate(shortCmd, 90) : Truncate(shortCmd, 105));
                 item.SubItems.Add(proc.Id.ToString()); item.SubItems.Add($"{proc.WorkingSet64 / 1048576d:0} MB");
                 item.SubItems.Add(cpuSamples.ContainsKey(proc.Id) ? "Updating…" : "—");
@@ -829,34 +564,17 @@ internal sealed class MainForm : Form
         UpdateSelectedMetrics();
     }
 
-    private static bool IsMinecraftProcess(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        bool badlion = text.Contains("badlion", StringComparison.OrdinalIgnoreCase) || text.Contains("PRODUCTION4", StringComparison.OrdinalIgnoreCase);
-        bool targetBuild = text.Contains("f8775e4", StringComparison.OrdinalIgnoreCase) || text.Contains("PRODUCTION4", StringComparison.OrdinalIgnoreCase);
-        bool gameMain = text.Contains("net.minecraft.client.main.Main", StringComparison.OrdinalIgnoreCase) || text.Contains("net.minecraft.client.main", StringComparison.OrdinalIgnoreCase);
-        bool launchMetadata = text.Contains("--gameDir", StringComparison.OrdinalIgnoreCase) || text.Contains("--assetsDir", StringComparison.OrdinalIgnoreCase) || text.Contains("minecraft", StringComparison.OrdinalIgnoreCase);
-        bool version189 = text.Contains("1.8.9", StringComparison.OrdinalIgnoreCase);
-        return targetBuild || (badlion && (gameMain || launchMetadata)) || (gameMain && version189);
-    }
-
-    private (string CommandLine, string ExecutablePath) ReadProcessMetadata(int pid)
+    private string ReadCommandLine(int pid)
     {
         try
         {
-            string script = $"$p=Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}'; if($p){{$p | Select-Object CommandLine,ExecutablePath | ConvertTo-Json -Compress}}";
-            var psi = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
-            psi.ArgumentList.Add("-NoProfile"); psi.ArgumentList.Add("-NonInteractive"); psi.ArgumentList.Add("-Command"); psi.ArgumentList.Add(script);
-            using var p = Process.Start(psi); if (p == null) return ("", "");
-            string output = p.StandardOutput.ReadToEnd(); if (!p.WaitForExit(1800)) { try { p.Kill(true); } catch { } return ("", ""); }
-            using var doc = JsonDocument.Parse(output);
-            string cmd = doc.RootElement.TryGetProperty("CommandLine", out var c) ? c.GetString() ?? "" : "";
-            string exe = doc.RootElement.TryGetProperty("ExecutablePath", out var e) ? e.GetString() ?? "" : "";
-            return (cmd, exe);
+            var psi = new ProcessStartInfo("powershell.exe", $"-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine\"") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            using var p = Process.Start(psi); if (p == null) return "";
+            string output = p.StandardOutput.ReadToEnd(); if (!p.WaitForExit(1200)) { try { p.Kill(); } catch { } return ""; }
+            return output.Trim();
         }
-        catch { return ("", ""); }
+        catch { return ""; }
     }
-
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..(max - 1)] + "…";
     private static string SafePriority(Process p) { try { return p.PriorityClass.ToString(); } catch { return "Unknown"; } }
@@ -919,7 +637,7 @@ internal sealed class MainForm : Form
         {
             if (DateTime.UtcNow >= nextProcessScanUtc)
             {
-                nextProcessScanUtc = DateTime.UtcNow.AddSeconds(5);
+                nextProcessScanUtc = DateTime.UtcNow.AddSeconds(10);
                 RefreshJavaProcesses();
             }
             foreach (ListViewItem item in processList.Items)
@@ -939,22 +657,9 @@ internal sealed class MainForm : Form
             cpuReadout.Text = selectedPid > 0 ? $"Selected Java PID: {selectedPid}   •   Process CPU: {(selected.Time == default ? "Sampling…" : "Live in process list")}" : "Select a Java process to monitor its CPU usage.";
             UpdateMemoryReadout();
             UpdateOverviewStats();
-            UpdateReplayReadout();
             UpdateAutomaticReplayCapture();
         }
         catch { }
-    }
-
-    private void UpdateReplayReadout()
-    {
-        if (replayStatusLabel != null && !replayStartPending) replayStatusLabel.Text = string.IsNullOrEmpty(lastReplayError) ? replayEngine.Status : lastReplayError;
-        if (replayDetailsLabel != null)
-        {
-            int buffered = replayEngine.IsRunning ? Math.Min(replayDurationSeconds, replayEngine.BufferedSeconds) : 0;
-            replayDetailsLabel.Text = $"Engine: {replayEngine.Encoder}  •  Buffer: {buffered}s / {replayDurationSeconds}s  •  {replayEngine.Resolution} / {replayEngine.Fps} FPS target";
-        }
-        if (replayMinecraftLabel != null) replayMinecraftLabel.Text = "Minecraft detection: " + (processList.Items.Cast<ListViewItem>().Any(i => i.Tag is true) ? "Badlion / Minecraft Java process detected" : "Waiting for target Minecraft process");
-        if (replayLastSavedLabel != null) replayLastSavedLabel.Text = "Last saved: " + lastSavedReplay;
     }
 
     private async void UpdateAutomaticReplayCapture()
@@ -962,12 +667,7 @@ internal sealed class MainForm : Form
         if (replayStartPending) return;
         bool gameRunning = processList.Items.Cast<ListViewItem>().Any(i => i.Tag is true &&
             int.TryParse(i.SubItems[1].Text, out int pid) && IsProcessAlive(pid));
-        if (gameRunning && replayEngine.IsRunning && !replayEngine.IsHealthy)
-        {
-            replayEngine.Stop("Capture stopped unexpectedly • waiting before automatic restart");
-            nextCaptureRetryUtc = DateTime.UtcNow.AddSeconds(15);
-        }
-        if (gameRunning && !replayEngine.IsRunning && DateTime.UtcNow >= nextCaptureRetryUtc)
+        if (gameRunning && !replayEngine.IsRunning)
         {
             replayStartPending = true;
             try
@@ -978,7 +678,6 @@ internal sealed class MainForm : Form
             }
             catch (Exception ex)
             {
-                nextCaptureRetryUtc = DateTime.UtcNow.AddSeconds(15);
                 if (replayStatusLabel != null) replayStatusLabel.Text = "Capture could not start: " + ex.Message;
             }
             finally { replayStartPending = false; }
@@ -986,7 +685,6 @@ internal sealed class MainForm : Form
         else if (!gameRunning && replayEngine.IsRunning)
         {
             replayEngine.Stop();
-            nextCaptureRetryUtc = DateTime.MinValue;
             if (replayStatusLabel != null) replayStatusLabel.Text = "Minecraft closed. Replay capture stopped.";
         }
     }

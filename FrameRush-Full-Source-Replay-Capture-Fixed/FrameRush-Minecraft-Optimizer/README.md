@@ -16,7 +16,7 @@ The EXE can then be run directly without a separately installed .NET runtime. An
 - **Hub:** main home page with system snapshot, Minecraft detection and quick navigation.
 - **Main:** live overview of CPU, RAM and the selected Minecraft Java process.
 - **Game Boost:** inspect Java command lines, select the correct process and apply reversible Above Normal priority.
-- **Recording:** live capture status, 30/60-second replay duration, configurable global hotkey, encoder diagnostics and save-directory selection.
+- **Recording:** replay duration, quality target, F9 hotkey display and save-directory selection UI.
 - **Live Preview:** preview surface and explicit inactive state when no capture backend is connected.
 - **Clip Library:** lists `fm-replay*.mkv` files from the configured folder and opens selected clips.
 - **Media Player:** choose an MKV/video file and open it in the Windows default media player.
@@ -26,20 +26,11 @@ The EXE can then be run directly without a separately installed .NET runtime. An
 - **System Information:** Windows architecture, logical processor count and physical memory.
 - **Settings:** restore checkpoint and safety/build information.
 
-## Replay capture
+## Replay capture status
 
-- Capture source is FFmpeg's `ddagrab` **lavfi video source** (`-f lavfi -i "ddagrab=framerate=60:draw_mouse=1"`), not an input demuxer.
-- Before capture, FrameRush checks for the `ddagrab` filter and `h264_qsv` encoder, then runs a short Quick Sync encoder initialisation probe. Capture does not silently fall back to CPU encoding.
-- Captures the Windows desktop while a positively identified Minecraft/Badlion Java process is running; this is not an isolated game-window hook. The primary path uses native desktop dimensions and a 60 FPS target without a forced scaling pass. If that path fails during initialisation, FrameRush makes one hardware-only Quick Sync VPP attempt at 1280x720 / 30 FPS; it never falls back to CPU encoding.
-- One-second MKV segments are held in a bounded rolling set. On save, completed segments are copied to a private snapshot before concat/remux so rotation cannot overwrite files being assembled. The recorder's segment timestamps are monitored for stalls, and capture is restarted after a cooldown. Replay output uses `fm-replay_*.mkv`.
-- F9 is the default global hotkey. F1–F12 can be selected on the Recording page. Replay duration is 30 or 60 seconds and the output directory is configurable.
-- A Windows notification sound is played only after the completed MKV passes the output checks.
-- Game audio and an embedded live preview are not implemented. The notification sound is not part of the recording.
-- FFmpeg capture and Quick Sync support depend on the installed FFmpeg build, Intel driver, Windows desktop session, and GPU load. 1080p60 is a target, not a guarantee; no zero-FPS-impact claim is made.
+This source version includes an FFmpeg-backed desktop replay capture engine. When a Minecraft-like Java process is detected, it attempts to capture the Windows desktop at 720p30, encode with Intel Quick Sync (`h264_qsv`), and keep a rolling MKV segment buffer. F9 assembles the previous 30 or 60 seconds into an `fm-replay_` clip.
 
-## Build / verification notes
-
-The project targets .NET 8 WinForms for Windows x64. `SetupAndRun.bat` retains its local .NET SDK bootstrap. Building and actual Desktop Duplication capture require Windows. The source package can be inspected on other operating systems, but Linux cannot validate Windows Desktop Duplication, Intel Quick Sync, global Windows hotkeys, or the Windows notification sound.
+The capture path uses FFmpeg's `ddagrab` filter through the `lavfi` input and downloads D3D11 frames before scaling. Actual capture still depends on the downloaded FFmpeg build, Windows Desktop Duplication support, graphics driver, and Quick Sync availability. This project has not been validated on every hardware configuration. The Live Preview page remains a placeholder; this revision does not render an embedded live preview or capture audio.
 
 ## Network button behaviour
 
